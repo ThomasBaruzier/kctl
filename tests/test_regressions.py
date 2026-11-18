@@ -505,11 +505,13 @@ def auth_state(private_dir, monkeypatch):
     home=("learner", "student-1"),
     page=object(),
     calls=[],
+    interfaces=[],
   )
 
   class Auth:
-    def __init__(self, jar):
+    def __init__(self, jar, *, interface=None):
       self.jar = jar
+      scenario.interfaces.append(interface)
 
     def home(self, probe=False):
       scenario.calls.append(("home", probe))
@@ -528,8 +530,9 @@ def auth_state(private_dir, monkeypatch):
     yield state, scenario
 
 
+@pytest.mark.parametrize("interface", [None, "wlan0"])
 def test_valid_session_never_requests_password_configuration(
-  auth_state, monkeypatch
+  auth_state, monkeypatch, interface
 ):
   state, scenario = auth_state
   reads = []
@@ -540,12 +543,15 @@ def test_valid_session_never_requests_password_configuration(
     return {"KCTL_STUDENT_ID": "student-1"}
 
   monkeypatch.setattr(session, "read_config", read_config)
-  jar, page = authenticate(state, interactive=False, quiet=True)
+  jar, page = authenticate(
+    state, interactive=False, quiet=True, interface=interface
+  )
 
   try:
     assert page is scenario.page
     assert reads == [("KCTL_STUDENT_ID",)]
     assert scenario.calls == [("home", True)]
+    assert scenario.interfaces == [interface]
   finally:
     jar.clear()
 
@@ -581,8 +587,9 @@ def test_password_only_configuration_is_rejected_when_login_is_needed(
   assert scenario.calls == [("home", True)]
 
 
+@pytest.mark.parametrize("interface", [None, "wlan0"])
 def test_credentials_are_loaded_after_session_probe_not_before(
-  auth_state, monkeypatch
+  auth_state, monkeypatch, interface
 ):
   state, scenario = auth_state
   scenario.home = ("guest", None)
@@ -599,7 +606,9 @@ def test_credentials_are_loaded_after_session_probe_not_before(
     return {name: configured[name] for name in names}
 
   monkeypatch.setattr(session, "read_config", read_config)
-  jar, page = authenticate(state, interactive=False, quiet=True)
+  jar, page = authenticate(
+    state, interactive=False, quiet=True, interface=interface
+  )
 
   try:
     assert page is scenario.page
@@ -611,15 +620,28 @@ def test_credentials_are_loaded_after_session_probe_not_before(
       ("home", True),
       ("login", "student-1", "configured-password"),
     ]
+    assert scenario.interfaces == [interface, interface]
   finally:
     jar.clear()
 
 
+@pytest.mark.parametrize(
+  "message",
+  [
+    "connection failed",
+    "cannot bind HTTPS connection to wlan0: operation not permitted",
+  ],
+)
 def test_probe_transport_failure_does_not_load_password_configuration(
-  auth_state, monkeypatch
+  auth_state, monkeypatch, message
 ):
   state, scenario = auth_state
-  scenario.home = Failure("connection failed")
+  error = Failure(message)
+  scenario.home = error
+  before = {
+    name: state.read(name, session.COOKIE_LIMIT)
+    for name in ("cookies.json", "account.json")
+  }
 
   def read_config(*names):
     assert names == ("KCTL_STUDENT_ID",)
@@ -627,10 +649,14 @@ def test_probe_transport_failure_does_not_load_password_configuration(
 
   monkeypatch.setattr(session, "read_config", read_config)
 
-  with pytest.raises(Failure, match="connection failed"):
-    authenticate(state, interactive=False)
+  with pytest.raises(Failure) as captured:
+    authenticate(state, interactive=False, interface="wlan0")
 
+  assert captured.value is error
   assert scenario.calls == [("home", True)]
+  assert scenario.interfaces == ["wlan0"]
+  for name, raw in before.items():
+    assert state.read(name, session.COOKIE_LIMIT) == raw
 
 
 def test_account_configuration_cannot_change_between_probe_and_login(

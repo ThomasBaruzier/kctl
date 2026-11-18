@@ -1,5 +1,6 @@
 import copy
 import errno
+import http.cookiejar
 import os
 import queue
 import threading
@@ -23,6 +24,8 @@ from kctl.auth_html import soup_html
 from kctl.cli import arguments
 from kctl.core import (
   CTL,
+  CTL_HOST,
+  FILE_LIMIT,
   HOME_URL,
   TEXT_LIMIT,
   Failure,
@@ -268,7 +271,9 @@ def test_submission_policy_applies_before_dashboard_failure(archive, monkeypatch
   monkeypatch.setattr(
     workflows, "authenticate", lambda *args, **kwargs: (new_jar(), verified_page)
   )
-  monkeypatch.setattr(workflows, "Reader", lambda *args: reader)
+  monkeypatch.setattr(
+    workflows, "Reader", lambda jar, stop, *, interface=None: reader
+  )
 
   code = workflows.run_sync(arguments([
     "--state-dir", str(root.parent / "state"),
@@ -294,18 +299,54 @@ def test_submission_policy_applies_before_dashboard_failure(archive, monkeypatch
     reopened.close()
 
 
+@pytest.mark.parametrize("interface", [None, "wlan0"])
 @pytest.mark.parametrize("enrolled", [False, True])
-def test_sync_reuses_auth_homepage_and_still_validates_enrollment(
-  archive, monkeypatch, enrolled
+def test_sync_routes_pages_downloads_and_session_reuse_consistently(
+  archive, monkeypatch, enrolled, interface
 ):
   archive.checkpoint()
   root = archive.root
   archive.close()
+  state_root = root.parent / "state"
+  saved = new_jar()
+  for name, domain in (
+    ("JSESSIONID", CTL_HOST),
+    ("SSOTOKEN", ".kmu.ac.kr"),
+  ):
+    saved.set_cookie(http.cookiejar.Cookie(
+      version=0,
+      name=name,
+      value="synthetic-" + name,
+      port=None,
+      port_specified=False,
+      domain=domain,
+      domain_specified=domain.startswith("."),
+      domain_initial_dot=domain.startswith("."),
+      path="/",
+      path_specified=True,
+      secure=True,
+      expires=None,
+      discard=True,
+      comment=None,
+      comment_url=None,
+      rest={},
+      rfc2109=False,
+    ))
+  expected_cookies = {
+    (cookie.name, cookie.domain, cookie.value) for cookie in saved
+  }
+  try:
+    with session_module.State(state_root) as state:
+      state.save_login(saved, "student-1")
+  finally:
+    saved.clear()
+
   requests = []
   retrievals = []
   jars = []
-  headers = Message()
-  headers["Content-Type"] = "text/html; charset=utf-8"
+  interfaces = []
+  course_url = CTL + "/Course.do?cmd=viewStudyHome&courseDTO.courseId=one"
+  attachment_url = CTL + "/lmsdata/reading.txt"
   markup = (
     '<form name="mainForm" method="post" action="/Main.do">'
     '<input type="hidden" name="userType" value="learner"></form>'
@@ -316,26 +357,80 @@ def test_sync_reuses_auth_homepage_and_still_validates_enrollment(
   if enrolled:
     markup += '<a onclick="viewMyCourse(\'one\')">Course</a>'
 
+  bodies = {
+    HOME_URL: markup.encode(),
+    course_url: (
+      '<form name="courseForm">'
+      '<input type="hidden" name="courseDTO.courseId" value="one">'
+      '<div id="bodyContent"><p>Updated instructions</p>'
+      '<a href="/lmsdata/reading.txt">Required reading</a></div></form>'
+    ).encode(),
+    attachment_url: ATTACHMENT,
+  }
+
   class HTTP:
-    def __init__(self, jar, limit, stop=None):
+    def __init__(self, jar, limit, stop=None, *, interface=None):
       self.jar = jar
       jars.append(jar)
+      interfaces.append(interface)
 
     @contextmanager
-    def open(self, url, data=None, probe=False):
+    def open(self, url, data=None, headers=None, probe=False):
       requests.append((url, data, probe))
-      assert url == HOME_URL
-      yield SimpleNamespace(status=200, headers=headers)
+      assert url in bodies
+      assert self.jar._policy.ctl_only
+      assert {
+        (cookie.name, cookie.domain, cookie.value) for cookie in self.jar
+      } == {("JSESSIONID", CTL_HOST, "synthetic-JSESSIONID")}
+      raw = bodies[url]
+      values = Message()
+      values["Content-Type"] = (
+        "text/plain" if url == attachment_url else "text/html; charset=utf-8"
+      )
+      values["Content-Length"] = str(len(raw))
+      yield SimpleNamespace(status=200, headers=values, raw=raw)
 
     def read(self, response):
-      return markup.encode()
+      return response.raw
+
+    def chunks(self, response, limit, seconds):
+      assert limit == FILE_LIMIT
+      assert seconds == 600
+      yield response.raw
 
   def retrieve(current, processor, reader, home, options, stop):
     assert home.account == "student-1"
     assert home.courses == {"one": "Course"}
     assert home.page.select_one('a[onclick="viewMyCourse(\'one\')"]') is not None
     retrievals.append(home)
-    return {"status": "complete", "code": 0}
+    events = queue.Queue()
+    producer = Producer(
+      reader=reader,
+      root=current.root,
+      snapshot=copy.deepcopy(current.data),
+      options=options,
+      events=events,
+      stop=stop,
+      home=home,
+    )
+    reader.course = "one"
+
+    try:
+      page = reader.page(course_url, "courseForm")
+      producer.content(
+        OWNER,
+        "Page",
+        PAGE,
+        [page.select_one("#bodyContent")],
+        course_url,
+        parent=COURSE,
+      )
+      while not events.empty():
+        workflows._receive(current, processor, events.get_nowait())
+    finally:
+      reader.course = ""
+
+    return {"status": "complete", "code": 0, "downloaded": producer.downloaded}
 
   monkeypatch.setattr(auth_module, "HTTP", HTTP)
   monkeypatch.setattr(reader_module, "HTTP", HTTP)
@@ -343,31 +438,68 @@ def test_sync_reuses_auth_homepage_and_still_validates_enrollment(
     session_module, "read_config", lambda *names: {name: "" for name in names}
   )
   monkeypatch.setattr(workflows, "_retrieve", retrieve)
+  common = ["--state-dir", str(state_root)]
+  if interface is not None:
+    common += ["--interface", interface]
   options = arguments([
-    "--state-dir", str(root.parent / "state"),
-    "sync", str(root), "--course", "one",
+    *common, "sync", str(root), "--course", "one",
+    "--no-submissions", "--jobs", "1", "--job-timeout", "60",
   ])
 
   if enrolled:
     assert workflows.run_sync(options) == 0
+    assert session_module.auth_command(arguments([*common, "status"])) == 0
   else:
     with pytest.raises(Failure, match="enrolled course"):
       workflows.run_sync(options)
 
-  assert requests == [(HOME_URL, None, True)]
+  assert requests == (
+    [
+      (HOME_URL, None, True),
+      (course_url, None, False),
+      (attachment_url, None, False),
+      (HOME_URL, None, True),
+    ]
+    if enrolled else [(HOME_URL, None, True)]
+  )
+  assert interfaces == [interface] * (3 if enrolled else 2)
   assert len(retrievals) == int(enrolled)
   assert all(len(jar) == 0 for jar in jars)
+  with session_module.State(state_root) as state:
+    assert state.account() == "student-1"
+    persisted = state.cookies()
+    try:
+      assert {
+        (cookie.name, cookie.domain, cookie.value) for cookie in persisted
+      } == expected_cookies
+    finally:
+      persisted.clear()
+
   reopened = Archive(root, create=False)
 
   try:
     if enrolled:
       assert reopened.data["run"]["status"] == "complete"
-      assert b"Source instructions" in reopened.read(
-        "extracted/Course.txt", 4096
-      )
+      assert reopened.data["run"]["upstream"]["downloaded"] == 1
+      assert reopened.data["run"]["local"]["processed_roots"] == 1
+      assert reopened.data["items"][COURSE]["include_submissions"] is False
+      key = identity(OWNER, attachment_url)
+      assert reopened.data["items"][OWNER]["documents"] == [key]
+      doc = reopened.data["documents"][key]
+      assert doc["role"] == "attachment"
+      assert doc["result"]["nodes"][""]["kind"] == ".txt"
+      assert reopened.read(doc["folder"] + "/reading.txt", 4096) == ATTACHMENT
+      text = reopened.read("extracted/Course.txt", 16384)
+      assert b"Updated instructions" in text
+      assert ATTACHMENT in text
+      assert "interface" not in reopened.data
+      assert "interface" not in reopened.data["run"]
+      assert "interface" not in doc
     else:
       assert reopened.data["run"] is None
+      assert reopened.data["documents"] == {}
       assert not reopened.exists("extracted/Course.txt")
+    reopened.validate()
   finally:
     reopened.close()
 

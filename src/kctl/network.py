@@ -3,7 +3,10 @@ from __future__ import annotations
 import copy
 import http.client
 import http.cookiejar
+import os
+import socket
 import ssl
+import sys
 import threading
 import time
 import urllib.error
@@ -11,6 +14,7 @@ import urllib.request
 import warnings
 
 from contextlib import contextmanager
+from functools import partial
 from typing import Any, Iterator
 from urllib.parse import urlsplit
 
@@ -258,6 +262,116 @@ def tls_context() -> ssl.SSLContext:
     raise Failure("TLS initialization failed") from None
 
 
+def _connection_reason(error: Any) -> str:
+  if isinstance(error, socket.gaierror):
+    return "name resolution failed"
+  if isinstance(error, ssl.SSLError):
+    return "TLS handshake failed"
+  if isinstance(error, TimeoutError):
+    return "timed out"
+  if isinstance(error, http.client.HTTPException):
+    return "upstream protocol failure"
+  if isinstance(error, OSError) and error.errno is not None:
+    return os.strerror(error.errno).lower()
+  return "connection failed"
+
+
+def _interface_device(interface: str) -> bytes:
+  require(
+    sys.platform in {"linux", "android"}
+    and hasattr(socket, "SO_BINDTODEVICE")
+    and hasattr(socket, "if_nametoindex"),
+    "--interface requires Linux device-binding support",
+  )
+  require(
+    isinstance(interface, str)
+    and interface
+    and interface.isprintable()
+    and not any(character.isspace() for character in interface)
+    and "/" not in interface,
+    "invalid network interface name",
+  )
+  device = os.fsencode(interface)
+  require(len(device) < 16, "invalid network interface name")
+
+  try:
+    socket.if_nametoindex(interface)
+  except OSError:
+    raise Failure(f"network interface {interface} is unavailable") from None
+
+  return device + b"\x00"
+
+
+def _bound_connection(
+  address: tuple[str, int],
+  timeout: Any,
+  source_address: Any,
+  *,
+  interface: str,
+  device: bytes,
+) -> socket.socket:
+  addresses = socket.getaddrinfo(*address, 0, socket.SOCK_STREAM)
+  last_error = None
+
+  for family, kind, protocol, _, target in addresses:
+    stream = None
+    connected = False
+
+    try:
+      stream = socket.socket(family, kind, protocol)
+      if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+        stream.settimeout(timeout)
+
+      try:
+        stream.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device)
+      except OSError as error:
+        raise Failure(
+          f"cannot bind HTTPS connection to {interface}: "
+          + _connection_reason(error)
+        ) from None
+
+      if source_address:
+        stream.bind(source_address)
+
+      stream.connect(target)
+      connected = True
+      return stream
+
+    except OSError as error:
+      last_error = error
+
+    finally:
+      if stream is not None and not connected:
+        stream.close()
+
+  if last_error is not None:
+    raise last_error
+  raise OSError("no resolved addresses")
+
+
+class _BoundHTTPSConnection(http.client.HTTPSConnection):
+  def __init__(
+    self, *args: Any, interface: str, device: bytes, **kwargs: Any
+  ):
+    super().__init__(*args, **kwargs)
+    self._create_connection = partial(
+      _bound_connection, interface=interface, device=device
+    )
+
+
+class _BoundHTTPSHandler(urllib.request.HTTPSHandler):
+  def __init__(
+    self, context: ssl.SSLContext, interface: str, device: bytes
+  ):
+    super().__init__(context=context)
+    self._connection = partial(
+      _BoundHTTPSConnection, interface=interface, device=device
+    )
+
+  def https_open(self, request: Any) -> Any:
+    return self.do_open(self._connection, request, context=self._context)
+
+
 class ReturnStatuses(urllib.request.HTTPErrorProcessor):
   def http_response(self, request: Any, response: Any) -> Any:
     return response
@@ -347,16 +461,26 @@ class HTTP:
     jar: http.cookiejar.CookieJar,
     limit: int,
     stop: threading.Event | None = None,
+    *,
+    interface: str | None = None,
   ):
     self.jar = jar
     self.limit = limit
     self.stop = stop
+    self.interface = interface
     self.requests = 0
     self.bytes = 0
     self.seconds = 0.0
+    device = _interface_device(interface) if interface is not None else None
+    context = tls_context()
+    handler = (
+      urllib.request.HTTPSHandler(context=context)
+      if device is None
+      else _BoundHTTPSHandler(context, interface, device)
+    )
     self.opener = urllib.request.build_opener(
       urllib.request.ProxyHandler({}),
-      urllib.request.HTTPSHandler(context=tls_context()),
+      handler,
       ReturnStatuses(),
     )
 
@@ -419,10 +543,23 @@ class HTTP:
     except urllib.error.URLError as error:
       if isinstance(error.reason, ssl.SSLCertVerificationError):
         raise Failure("TLS certificate verification failed") from None
-      raise Failure("connection failed or timed out") from None
+      raise Failure(
+        f"connection to {host} via {self.interface} failed: "
+        + _connection_reason(error.reason)
+        if self.interface is not None
+        else "connection failed or timed out"
+      ) from None
 
-    except (ssl.SSLError, TimeoutError, http.client.HTTPException):
-      raise Failure("upstream transport failed or timed out") from None
+    except ssl.SSLCertVerificationError:
+      raise Failure("TLS certificate verification failed") from None
+
+    except (ssl.SSLError, TimeoutError, http.client.HTTPException) as error:
+      raise Failure(
+        f"connection to {host} via {self.interface} failed: "
+        + _connection_reason(error)
+        if self.interface is not None
+        else "upstream transport failed or timed out"
+      ) from None
 
     finally:
       self.seconds += time.monotonic() - started

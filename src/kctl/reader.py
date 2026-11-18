@@ -422,8 +422,14 @@ def _page_fields(page: Any, form: str) -> list[tuple[str, str]]:
 
 
 class Reader:
-  def __init__(self, jar: Any, stop: threading.Event):
-    self.http = HTTP(jar, 2000, stop)
+  def __init__(
+    self,
+    jar: Any,
+    stop: threading.Event,
+    *,
+    interface: str | None = None,
+  ):
+    self.http = HTTP(jar, 2000, stop, interface=interface)
     self.course = ""
 
   def request(

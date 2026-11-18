@@ -1,14 +1,15 @@
 # kctl
 
-Save your Keimyung University CTL courses for offline reading and search.
+Archive your Keimyung University CTL courses for offline reading and search.
 
-kctl downloads course pages and attachments, extracts supported files, runs
-English OCR, and creates one text file per course. Original files are kept.
+kctl saves course pages and attachments, extracts supported documents, runs
+English OCR, and produces one searchable text file per course. Original
+attachments are kept alongside the extracted content.
 
-## Setup
+## Quick start
 
-Requires Linux or another supported POSIX system, Python 3.12 or 3.13, and
-[uv](https://docs.astral.sh/uv/).
+Requires Python 3.12 or 3.13, [uv](https://docs.astral.sh/uv/), and Linux or
+another supported POSIX system.
 
 From the project directory:
 
@@ -16,29 +17,20 @@ From the project directory:
 uv sync
 cp .env.example .env
 chmod 600 .env
-```
-
-The example includes a public Sectigo intermediate certificate and its SHA-256
-fingerprint for CTL. Normally, only these optional login fields need editing:
-
-- `KCTL_STUDENT_ID`: your student ID.
-- `KCTL_PASSWORD`: your password.
-
-A saved session is reused when possible. Otherwise, kctl uses configured
-credentials or prompts in an interactive terminal.
-
-If CTL's certificate chain changes, update `KCTL_INTERMEDIATE_PEM` and
-`KCTL_INTERMEDIATE_SHA256` together using a trusted source. Existing `.env` files
-are not updated automatically.
-
-## Run
-
-```sh
 uv run kctl
 ```
 
-This downloads, processes, and exports your courses into `dump/`.
-Run it again to update the archive. Unchanged results are reused.
+kctl reuses a saved session when possible. Otherwise, it prompts for your
+student ID and password in an interactive terminal. To supply credentials
+without prompting, set `KCTL_STUDENT_ID` and `KCTL_PASSWORD` in `.env`.
+
+The example configuration includes the certificate settings needed for CTL.
+Normally, these do not need editing.
+
+## Update your archive
+
+Running kctl without a command downloads, processes, and exports your courses
+into `dump/`. Run it again to update the archive; unchanged results are reused.
 
 Submission files are included by default. To exclude them:
 
@@ -46,50 +38,88 @@ Submission files are included by default. To exclude them:
 uv run kctl sync --no-submissions
 ```
 
-## Find your files
-
-- `dump/extracted/`: one searchable TXT file per course.
-- `dump/documents/index.md`: browse course pages and original files.
-- `dump/.ctl/`: internal state; do not edit.
-
-Each course TXT ends with Extraction notes explaining known limitations.
-
-## Useful commands
-
-| Command | Task |
-| --- | --- |
-| `uv run kctl sync` | Update everything |
-| `uv run kctl process` | Process downloaded files offline |
-| `uv run kctl export` | Rebuild TXT exports without conversion |
-| `uv run kctl status` | Check login status |
-| `uv run kctl --help` | Show options |
-
-Use another archive directory or select a course by its CTL ID:
+Choose another archive directory or select a course by its CTL ID:
 
 ```sh
 uv run kctl sync ./semester
 uv run kctl sync --course COURSE_ID
 ```
 
-Directory and course selection also work with `process` and `export`.
-Local commands do not need credentials or certificate settings.
+Repeat `--course` to select several courses. Archive directory and course
+selection also work with `process` and `export`.
 
-## Limits and recovery
+## Read and search
 
-OCR can misread text. Diagrams, layouts, SmartArt, and interactive content may
-not be fully captured. Check originals for important details.
+| Location | Contents |
+| --- | --- |
+| `dump/extracted/` | One searchable TXT file per course |
+| `dump/documents/index.md` | Navigation for saved pages and original files |
+| `dump/.ctl/` | Internal archive state; do not edit |
 
-A partial result means available content was kept with limitations. Older usable
-output may be retained when a new conversion is incomplete. Missing or damaged
-inputs can prevent an export from being replaced.
+Each course TXT ends with **Extraction notes** describing any known gaps.
+OCR and document conversion can miss or misread content, so consult the
+originals for important details.
 
-After an interruption, rerun the command. Do not delete `dump/` or use `--force`
+## Commands
+
+| Command | Purpose |
+| --- | --- |
+| `uv run kctl sync` | Download, process, and export courses |
+| `uv run kctl process` | Process downloaded files and export, entirely offline |
+| `uv run kctl export` | Rebuild TXT exports without rerunning conversion |
+| `uv run kctl status` | Check whether your session is signed in |
+| `uv run kctl login` | Reuse your session or sign in |
+| `uv run kctl logout` | Sign out remotely and remove saved local login state |
+| `uv run kctl forget` | Remove saved local login state without contacting CTL |
+| `uv run kctl --help` | Show available commands and options |
+
+You can also use `./run.sh` in place of `uv run kctl`.
+
+### Optional network interface
+
+On Linux, select an interface for login, course retrieval, and downloads:
+
+```sh
+uv run kctl --interface wlan0 sync
+```
+
+Without this option, kctl uses normal system routing. The selection applies
+only to that command, with no unbound fallback. DNS still uses the system
+resolver, and existing routing and firewall rules still apply.
+
+## Partial results and recovery
+
+A partial result means available content was saved with limitations. Exit
+status `3` can reflect extraction limitations even when every download
+succeeded. Review the course TXT's Extraction notes for details.
+
+After an interruption, rerun the command. Older usable output may be retained
+when a new conversion is incomplete; missing or damaged inputs can prevent
+an export from being replaced. Do not delete the archive or use `--force`
 just to clear warnings.
+
+If CTL's certificate chain changes, update `KCTL_INTERMEDIATE_PEM` and
+`KCTL_INTERMEDIATE_SHA256` together from a trusted source. Existing `.env`
+files are not updated automatically.
 
 ## Privacy
 
-Keep `.env`, `dump/`, and saved login state private. They can contain passwords,
-grades, feedback, and submissions.
+Keep `.env`, your archive, and saved login state private. They may contain
+credentials, grades, feedback, and submitted work. Use a separate archive
+for each account.
 
-Use a separate archive for each account. `uv run kctl forget` removes saved
-local authentication state, not your archive or `.env`.
+`forget` does not delete your archive or `.env`. A fresh login or remote
+logout may affect other university sessions. Selecting a direct interface
+may take university traffic outside your VPN; HTTPS remains enabled.
+
+## Development
+
+Install development dependencies, run the tests, and check patch whitespace:
+
+```sh
+uv sync --group dev
+uv run python -m pytest
+git diff --check
+```
+
+Test changes against both supported Python versions before release.

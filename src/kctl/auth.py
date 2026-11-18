@@ -17,6 +17,7 @@ from .auth_html import (
   declared_literal,
   function_body,
   navigation_script,
+  soup_html,
   text_of,
 )
 from .core import (
@@ -63,6 +64,32 @@ def interactive_terminal() -> None:
     termios.tcgetattr(descriptor)
   finally:
     os.close(descriptor)
+
+
+def _login_document(headers: Any, raw: bytes) -> AuthDocument:
+  if (
+    len(raw) <= 4096
+    and headers.get_content_type() in {"text/html", "text/plain"}
+  ):
+    try:
+      page = soup_html(raw.decode("utf-8-sig"))
+    except (UnicodeError, AssertionError, ValueError, RecursionError):
+      page = None
+
+    if (
+      page is not None
+      and not page.select(
+        "form, input, select, textarea, button, script, iframe, object, embed"
+      )
+      and text_of(page.body or page).casefold().removesuffix(".")
+      == "service temporarily unavailable"
+    ):
+      raise Failure(
+        "SSO returned a service-unavailable page instead of the login form. "
+        "Check the selected network route."
+      )
+
+  return auth_document(headers, raw)
 
 
 def _enabled(control: Any) -> bool:
@@ -323,9 +350,9 @@ def _logout_completion(document: AuthDocument) -> None:
 
 
 class Auth:
-  def __init__(self, jar: Any):
+  def __init__(self, jar: Any, *, interface: str | None = None):
     self.jar = jar
-    self.http = HTTP(jar, 12)
+    self.http = HTTP(jar, 12, interface=interface)
 
   def fetch(
     self,
@@ -377,7 +404,7 @@ class Auth:
     self, student_id: str, password: str | None = None
   ) -> Any:
     require(valid_id(student_id), "invalid student id")
-    document = auth_document(*self.fetch(LOGIN_FORM_URL))
+    document = _login_document(*self.fetch(LOGIN_FORM_URL))
     encoding, hidden = _password_form(document)
 
     if password is None:

@@ -410,9 +410,11 @@ def run_sync(options: argparse.Namespace) -> int:
       saved = isolated = None
 
       try:
-        saved, page = authenticate(state, interactive=True, quiet=True)
+        saved, page = authenticate(
+          state, interactive=True, quiet=True, interface=options.interface
+        )
         isolated = ctl_jar(saved)
-        reader = Reader(isolated, stop)
+        reader = Reader(isolated, stop, interface=options.interface)
         home = reader.home(page)
 
         require(

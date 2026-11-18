@@ -21,6 +21,7 @@ def test_no_command_selects_complete_sync():
   assert options.force is False
   assert options.course is None
   assert options.state_dir is None
+  assert options.interface is None
   assert options.job_timeout == 900
   assert 1 <= options.jobs <= 4
 
@@ -77,6 +78,56 @@ def test_state_directory_value_is_not_mistaken_for_a_command():
   assert options.state_dir == Path("export")
 
 
+@pytest.mark.parametrize(
+  "argv",
+  [
+    ["--interface", "wlan0"],
+    ["--interface=wlan0"],
+    ["--interface", "wlan0", "sync"],
+    ["sync", "--interface", "wlan0"],
+  ],
+)
+def test_global_interface_option(argv):
+  options = cli.arguments(argv)
+
+  assert options.command == "sync"
+  assert options.interface == "wlan0"
+
+
+def test_interface_value_is_not_mistaken_for_a_command():
+  options = cli.arguments(["--interface", "export"])
+
+  assert options.command == "sync"
+  assert options.interface == "export"
+
+
+def test_interface_combines_with_existing_global_and_sync_options():
+  options = cli.arguments([
+    "--state-dir", "private",
+    "--interface", "wlan0",
+    "--course", "one",
+    "--no-submissions",
+  ])
+
+  assert options.command == "sync"
+  assert options.state_dir == Path("private")
+  assert options.interface == "wlan0"
+  assert options.course == ["one"]
+  assert options.include_submissions is False
+
+
+@pytest.mark.parametrize(
+  "command",
+  ["sync", "login", "status", "logout", "process", "export", "forget"],
+)
+def test_interface_is_parsed_without_network_initialization(command, monkeypatch):
+  monkeypatch.setitem(sys.modules, "kctl.network", None)
+  options = cli.arguments([command, "--interface", "nonexistent"])
+
+  assert options.command == command
+  assert options.interface == "nonexistent"
+
+
 def test_process_supports_explicit_originals():
   options = cli.arguments([
     "process",
@@ -120,6 +171,7 @@ def test_authentication_commands(command):
   options = cli.arguments([command])
 
   assert options.command == command
+  assert options.interface is None
   assert not hasattr(options, "archive")
 
 
@@ -141,6 +193,7 @@ def test_authentication_commands(command):
     ["sync", "--course", ""],
     ["sync", "--course", " padded"],
     ["sync", "--ref"],
+    ["sync", "--inter", "wlan0"],
     ["process", "--refresh"],
     ["process", "--no-submissions"],
     ["process", "--course", "one", "--file", "documents/file.txt"],
@@ -149,6 +202,8 @@ def test_authentication_commands(command):
     ["status", "--refresh"],
     ["login", "dump"],
     ["--state-dir"],
+    ["--interface"],
+    ["sync", "--interface"],
   ],
 )
 def test_invalid_arguments_fail_without_dispatch(argv):
@@ -166,6 +221,8 @@ def test_root_help_describes_default_without_running_workflow(capsys):
   text = capsys.readouterr().out
   assert "With no command, run sync" in text
   assert "local-only" in text
+  assert "--interface NAME" in text
+  assert "system DNS unchanged" in " ".join(text.split())
 
 
 def test_implicit_sync_help(capsys):
@@ -309,7 +366,7 @@ def test_help_does_not_run_platform_checks(monkeypatch):
   monkeypatch.setattr(cli, "require_runtime", unexpected)
 
   with pytest.raises(SystemExit) as captured:
-    cli.main(["--help"])
+    cli.main(["--interface", "nonexistent", "--help"])
 
   assert captured.value.code == 0
 

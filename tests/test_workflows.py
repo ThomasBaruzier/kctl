@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 import kctl
+import kctl.cli as cli
 import kctl.workflows as workflows
 
 from kctl.cli import arguments
@@ -81,6 +82,8 @@ def stages(monkeypatch, private_dir):
     archives=[],
     processors=[],
     jars=[],
+    auth_interfaces=[],
+    reader_interfaces=[],
     producer_events=[
       event(
         "done",
@@ -128,8 +131,9 @@ def stages(monkeypatch, private_dir):
     def save_cookies(self, jar):
       state.calls.append(("save-cookies",))
 
-  def authenticate(saved_state, interactive, quiet):
+  def authenticate(saved_state, interactive, quiet, *, interface=None):
     state.calls.append(("authenticate", interactive, quiet))
+    state.auth_interfaces.append(interface)
     if state.auth_error is not None:
       raise state.auth_error
     jar = http.cookiejar.CookieJar()
@@ -147,9 +151,10 @@ def stages(monkeypatch, private_dir):
     return jar
 
   class Reader:
-    def __init__(self, jar, stop):
+    def __init__(self, jar, stop, *, interface=None):
       self.jar = jar
       self.stop = stop
+      state.reader_interfaces.append(interface)
 
     def home(self, page):
       assert page is state.home_page
@@ -344,6 +349,8 @@ def test_default_sync_runs_all_stages_once(stages):
   assert ("finish", "complete") in calls
   assert stages.producer_finished.is_set()
   assert stages.producer_reader.stop.is_set()
+  assert stages.auth_interfaces == [None]
+  assert stages.reader_interfaces == [None]
   assert all(len(jar) == 0 for jar in stages.jars)
 
   selected = {
@@ -351,6 +358,28 @@ def test_default_sync_runs_all_stages_once(stages):
   }
   assert selected == {"current-one", "submission-one", "current-two"}
   assert "historical-one" not in selected
+
+
+def test_sync_uses_one_interface_without_persisting_it(stages):
+  before_items = copy.deepcopy(stages.data["items"])
+  before_documents = copy.deepcopy(stages.data["documents"])
+
+  assert run_sync(arguments(["--interface", "wlan0"])) == 0
+
+  assert stages.auth_interfaces == ["wlan0"]
+  assert stages.reader_interfaces == ["wlan0"]
+  assert stages.producer_snapshot == {
+    "items": before_items,
+    "documents": before_documents,
+  }
+  archive = stages.archives[0]
+  assert archive.data["items"] == before_items
+  assert archive.data["documents"] == before_documents
+  assert "interface" not in archive.data
+  assert "interface" not in archive.data["run"]
+  assert stages.processors[0].seen == {
+    "current-one", "submission-one", "current-two",
+  }
 
 
 def test_authentication_state_is_released_before_final_processing_and_export(stages):
@@ -416,6 +445,30 @@ def test_authentication_failure_does_not_construct_archive_or_reader(stages):
   assert ("home",) not in stages.calls
   assert not any(call[0] == "archive-open" for call in stages.calls)
   assert ("state-close",) in stages.calls
+
+
+def test_binding_failure_reaches_cli_without_route_or_login_retry(
+  stages, monkeypatch, capsys
+):
+  message = "cannot bind HTTPS connection to wlan0: operation not permitted"
+  stages.auth_error = Failure(message)
+  monkeypatch.setattr(cli, "require_runtime", lambda: None)
+  monkeypatch.setattr(cli.os, "umask", lambda value: None)
+  monkeypatch.setattr(cli.multiprocessing, "freeze_support", lambda: None)
+
+  assert cli.main(["--interface", "wlan0", "sync"]) == 2
+
+  output = capsys.readouterr()
+  assert output.err == "error: " + message + "\n"
+  assert output.out == ""
+  assert stages.auth_interfaces == ["wlan0"]
+  assert stages.reader_interfaces == []
+  assert stages.calls.count(("authenticate", True, True)) == 1
+  assert ("state-close",) in stages.calls
+  assert not any(
+    call[0] in {"archive-open", "producer", "export"}
+    for call in stages.calls
+  )
 
 
 def test_selected_sync_only_processes_and_exports_that_course(stages):
@@ -516,9 +569,11 @@ def test_midrun_session_expiry_does_not_restart_authentication(stages):
     ),
   ]
 
-  assert run_sync(arguments([])) == 1
+  assert run_sync(arguments(["--interface", "wlan0"])) == 1
   assert stages.calls.count(("authenticate", True, True)) == 1
   assert stages.calls.count(("home",)) == 1
+  assert stages.auth_interfaces == ["wlan0"]
+  assert stages.reader_interfaces == ["wlan0"]
   assert any(call[0] == "export" for call in stages.calls)
 
 
@@ -571,11 +626,14 @@ def test_missing_course_after_partial_retrieval_is_reported_without_losing_other
   assert stages.archives[0].data["run"]["unrecorded_courses"] == 1
 
 
-def test_local_processing_never_authenticates_or_fetches_home(stages):
-  assert run_process(arguments(["process"])) == 0
+@pytest.mark.parametrize("extra", [[], ["--interface", "nonexistent"]])
+def test_local_processing_never_authenticates_or_fetches_home(stages, extra):
+  assert run_process(arguments(["process", *extra])) == 0
 
   assert not any(call[0] == "state-enter" for call in stages.calls)
   assert not any(call[0] == "authenticate" for call in stages.calls)
+  assert stages.auth_interfaces == []
+  assert stages.reader_interfaces == []
   assert ("home",) not in stages.calls
   assert ("begin", "process") in stages.calls
   assert ("export", ("course/one", "course/two")) in stages.calls
@@ -600,7 +658,9 @@ def test_explicit_historical_file_is_processed_without_retrieval_or_reattachment
   enqueued = [call for call in stages.calls if call[0] == "enqueue"]
   assert enqueued == [("enqueue", "historical-one")]
   assert ("export", ("course/one",)) in stages.calls
-  assert not any(call[0] in {"document", "item", "producer"} for call in stages.calls)
+  assert not any(
+    call[0] in {"document", "item", "producer"} for call in stages.calls
+  )
   assert stages.archives[0].current["course/one"] == [
     "current-one", "submission-one",
   ]
@@ -695,17 +755,24 @@ def test_pending_publication_is_not_finalized_during_abort(stages, capsys):
   assert ("archive-close",) in stages.calls
 
 
-def test_export_only_does_not_replace_processing_run_or_regenerate_views(stages):
+@pytest.mark.parametrize("extra", [[], ["--interface", "nonexistent"]])
+def test_export_only_does_not_replace_processing_run_or_regenerate_views(
+  stages, extra
+):
   stages.data["run"] = {"command": "sync", "status": "partial"}
   original = copy.deepcopy(stages.data["run"])
 
-  assert run_export(arguments(["export", "--course", "two"])) == 0
+  assert run_export(arguments(["export", "--course", "two", *extra])) == 0
 
   assert ("prepare-export",) in stages.calls
   assert ("prepare",) not in stages.calls
   assert ("views",) not in stages.calls
-  assert not any(call[0] in {"begin", "finish", "processor"} for call in stages.calls)
+  assert not any(
+    call[0] in {"begin", "finish", "processor"} for call in stages.calls
+  )
   assert not any(call[0] == "authenticate" for call in stages.calls)
+  assert stages.auth_interfaces == []
+  assert stages.reader_interfaces == []
   assert ("export", ("course/two",)) in stages.calls
   assert stages.archives[0].data["run"] == original
 

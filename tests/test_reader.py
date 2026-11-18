@@ -54,7 +54,9 @@ def homepage(account="student-1"):
 
 @pytest.fixture
 def upstream(monkeypatch):
-  state = SimpleNamespace(responses=deque(), requests=[], closed=0)
+  state = SimpleNamespace(
+    responses=deque(), requests=[], interfaces=[], closed=0
+  )
 
   def enqueue(body, status=200, headers=(), charset="utf-8"):
     message = Message()
@@ -69,9 +71,11 @@ def upstream(monkeypatch):
     ))
 
   class HTTP:
-    def __init__(self, jar, limit, stop):
+    def __init__(self, jar, limit, stop, *, interface=None):
       assert limit == 2000
+      self.jar = jar
       self.stop = stop
+      state.interfaces.append(interface)
 
     @contextmanager
     def open(self, url, data=None):
@@ -90,6 +94,23 @@ def upstream(monkeypatch):
   state.enqueue = enqueue
   state.reader = Reader(object(), threading.Event())
   return state
+
+
+@pytest.mark.parametrize("interface", [None, "wlan0"])
+def test_reader_forwards_interface_to_its_shared_transport(upstream, interface):
+  upstream.interfaces.clear()
+  jar = object()
+  stop = threading.Event()
+  reader = Reader(jar, stop, interface=interface)
+  transport = reader.http
+  upstream.enqueue(homepage())
+
+  assert reader.home().account == "student-1"
+  assert reader.http is transport
+  assert transport.jar is jar
+  assert transport.stop is stop
+  assert upstream.interfaces == [interface]
+  assert upstream.requests == [(HOME_URL, None)]
 
 
 def test_form_fields_preserve_context_and_selected_values():

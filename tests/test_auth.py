@@ -134,6 +134,7 @@ def upstream(monkeypatch):
   state = SimpleNamespace(
     responses=deque(),
     requests=[],
+    interfaces=[],
     closed=0,
     terminal_calls=0,
   )
@@ -146,11 +147,13 @@ def upstream(monkeypatch):
     charset="utf-8",
   ):
     message = Message()
-    message["Content-Type"] = "text/html; charset=" + charset
+    message["Content-Type"] = (
+      "text/html" + ("; charset=" + charset if charset is not None else "")
+    )
     for name, value in headers:
       message[name] = value
 
-    raw = body.encode(charset) if isinstance(body, str) else body
+    raw = body.encode(charset or "utf-8") if isinstance(body, str) else body
     state.responses.append(SimpleNamespace(
       status=status,
       headers=message,
@@ -159,9 +162,10 @@ def upstream(monkeypatch):
     ))
 
   class HTTP:
-    def __init__(self, jar, limit, stop=None):
+    def __init__(self, jar, limit, stop=None, *, interface=None):
       assert limit == 12
       self.jar = jar
+      state.interfaces.append(interface)
 
     @contextmanager
     def open(self, url, data=None, headers=None, probe=False):
@@ -715,3 +719,183 @@ def test_logout_requires_guest_state_at_end(upstream):
 
   with pytest.raises(Failure, match="guest status not confirmed"):
     auth.Auth(jar).logout()
+
+
+@pytest.mark.parametrize("interface", [None, "wlan0"])
+@pytest.mark.parametrize("operation", ["probe", "login", "logout"])
+def test_selected_transport_is_used_for_the_whole_auth_operation(
+  upstream, interface, operation
+):
+  jar = new_jar(ctl_only=operation == "probe")
+  client = auth.Auth(jar, interface=interface)
+
+  if operation == "probe":
+    upstream.enqueue(home())
+    assert client.home(probe=True)[:2] == ("learner", "student-1")
+    expected = [HOME_URL]
+  elif operation == "login":
+    queue_login(upstream)
+    client.password_login("student-1", password="test")
+    expected = [LOGIN_FORM_URL, LOGIN_POST_URL, INDEX_URL, HOME_URL]
+  else:
+    jar.set_cookie(cookie())
+    issue_sso(jar)
+    queue_logout(upstream)
+    client.logout()
+    expected = [
+      CTL_LOGOUT_URL, LOGOUT_BRIDGE_URL, SSO_LOGOUT_URL, INDEX_URL, HOME_URL,
+    ]
+
+  assert upstream.interfaces == [interface]
+  assert [request[0] for request in upstream.requests] == expected
+  assert upstream.closed == len(expected)
+  assert not upstream.responses
+
+
+@pytest.mark.parametrize("password", [None, "must-not-submit"])
+def test_binding_failure_before_form_does_not_prompt_post_or_change_transport(
+  upstream, monkeypatch, password
+):
+  client = auth.Auth(new_jar(), interface="wlan0")
+  error = Failure(
+    "cannot bind HTTPS connection to wlan0: operation not permitted"
+  )
+  calls = []
+
+  @contextmanager
+  def fail(url, data=None, probe=False):
+    calls.append((url, data, probe))
+    raise error
+    yield
+
+  monkeypatch.setattr(client.http, "open", fail)
+
+  with pytest.raises(Failure) as captured:
+    client.password_login("student-1", password=password)
+
+  assert captured.value is error
+  assert calls == [(LOGIN_FORM_URL, None, False)]
+  assert upstream.interfaces == ["wlan0"]
+  assert upstream.terminal_calls == 0
+
+
+@pytest.mark.parametrize("charset", [None, "utf-8"])
+@pytest.mark.parametrize(
+  "body",
+  [
+    "Service temporarily unavailable",
+    "<h1>Service temporarily unavailable.</h1>",
+    (
+      "<html><head><title>Service temporarily unavailable</title></head>"
+      "<body><p> Service temporarily\nunavailable </p></body></html>"
+    ),
+  ],
+)
+def test_short_service_response_has_actionable_diagnostic_before_prompt(
+  upstream, body, charset
+):
+  upstream.enqueue(body, charset=charset)
+
+  with pytest.raises(Failure) as captured:
+    auth.Auth(new_jar(), interface="wlan0").password_login("student-1")
+
+  assert captured.value.message == (
+    "SSO returned a service-unavailable page instead of the login form. "
+    "Check the selected network route."
+  )
+  assert captured.value.code == 2
+  assert upstream.requests == [(LOGIN_FORM_URL, None, False)]
+  assert upstream.terminal_calls == 0
+  assert upstream.closed == 1
+
+
+def test_plain_text_service_response_is_recognized(upstream):
+  upstream.enqueue("Service temporarily unavailable", charset=None)
+  upstream.responses[0].headers.replace_header("Content-Type", "text/plain")
+
+  with pytest.raises(Failure, match="Check the selected network route"):
+    auth.Auth(new_jar()).password_login("student-1", password="secret")
+
+  assert upstream.requests == [(LOGIN_FORM_URL, None, False)]
+
+
+def test_service_response_diagnostic_does_not_echo_response_details(upstream):
+  upstream.enqueue(
+    '<html><head><title>private request identifier</title></head>'
+    '<body><p data-private="secret">Service temporarily unavailable</p>'
+    "</body></html>",
+    charset=None,
+  )
+
+  with pytest.raises(Failure) as captured:
+    auth.Auth(new_jar()).password_login("student-1", password="private-password")
+
+  assert "selected network route" in captured.value.message
+  assert "private" not in captured.value.message
+  assert "secret" not in captured.value.message
+  assert upstream.requests == [(LOGIN_FORM_URL, None, False)]
+
+
+@pytest.mark.parametrize(
+  "body",
+  [
+    "<p>Other unexpected response</p>",
+    "<p>Service temporarily unavailable</p><p>Additional content</p>",
+    "<form>Service temporarily unavailable</form>",
+    "<p>Service temporarily unavailable</p><input name='context'>",
+    "<p>Service temporarily unavailable</p><script>initialize()</script>",
+    "<p>Service temporarily unavailable</p><iframe></iframe>",
+    " " * 4096 + "Service temporarily unavailable",
+    b"\xffService temporarily unavailable",
+  ],
+)
+def test_other_login_responses_keep_strict_charset_validation(upstream, body):
+  upstream.enqueue(body, charset=None)
+
+  with pytest.raises(Failure) as captured:
+    auth.Auth(new_jar()).password_login("student-1", password="secret")
+
+  assert captured.value.message == "missing or ambiguous authentication charset"
+  assert upstream.requests == [(LOGIN_FORM_URL, None, False)]
+  assert upstream.terminal_calls == 0
+
+
+def test_service_phrase_does_not_replace_password_form_validation(upstream):
+  queue_login(
+    upstream,
+    form=password_form("<p>Service temporarily unavailable</p>"),
+  )
+
+  auth.Auth(new_jar()).password_login("student-1", password="test")
+
+  assert len(upstream.requests) == 4
+  assert upstream.requests[1][0] == LOGIN_POST_URL
+
+
+@pytest.mark.parametrize("boundary", ["home", "handoff"])
+def test_service_response_diagnostic_is_limited_to_login_form_fetch(
+  upstream, boundary
+):
+  if boundary == "handoff":
+    upstream.enqueue(password_form())
+  upstream.enqueue("Service temporarily unavailable", charset=None)
+  client = auth.Auth(new_jar())
+
+  with pytest.raises(Failure) as captured:
+    if boundary == "home":
+      client.home()
+    else:
+      client.password_login("student-1", password="test")
+
+  assert captured.value.message == "missing or ambiguous authentication charset"
+  assert len(upstream.requests) == (1 if boundary == "home" else 2)
+
+
+def test_service_http_error_keeps_the_status_diagnostic(upstream):
+  upstream.enqueue("Service temporarily unavailable", status=503, charset=None)
+
+  with pytest.raises(Failure, match="authentication returned HTTP 503"):
+    auth.Auth(new_jar()).password_login("student-1")
+
+  assert upstream.terminal_calls == 0
+  assert upstream.requests == [(LOGIN_FORM_URL, None, False)]

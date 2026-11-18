@@ -1,5 +1,7 @@
+import errno
 import http.cookiejar
 import io
+import socket
 import ssl
 import threading
 import time
@@ -88,7 +90,14 @@ class Response:
 def transport(monkeypatch):
   monkeypatch.setattr(network, "tls_context", lambda: None)
 
-  def create(response=None, jar=None, limit=10, stop=None, error=None):
+  def create(
+    response=None,
+    jar=None,
+    limit=10,
+    stop=None,
+    error=None,
+    interface=None,
+  ):
     response = response if response is not None else Response()
     jar = jar if jar is not None else new_jar()
     state = SimpleNamespace(
@@ -118,7 +127,7 @@ def transport(monkeypatch):
       return Opener()
 
     monkeypatch.setattr(network.urllib.request, "build_opener", build)
-    state.http = HTTP(jar, limit, stop)
+    state.http = HTTP(jar, limit, stop, interface=interface)
     return state
 
   return create
@@ -421,6 +430,7 @@ def test_transport_uses_no_proxies_and_returns_statuses(transport):
 
   assert isinstance(state.handlers[0], urllib.request.ProxyHandler)
   assert state.handlers[0].proxies == {}
+  assert type(state.handlers[1]) is urllib.request.HTTPSHandler
   assert isinstance(state.handlers[-1], ReturnStatuses)
 
   with state.http.open(HOME_URL) as response:
@@ -730,6 +740,10 @@ def test_body_timeout_is_checked_after_a_read(transport, monkeypatch):
       TimeoutError("private detail"),
       "upstream transport failed or timed out",
     ),
+    (
+      ssl.SSLCertVerificationError("private detail"),
+      "TLS certificate verification failed",
+    ),
   ],
 )
 def test_transport_failures_have_safe_messages(transport, error, message):
@@ -741,3 +755,118 @@ def test_transport_failures_have_safe_messages(transport, error, message):
 
   assert captured.value.message == message
   assert state.request.data is None
+
+
+def test_default_transport_does_not_inspect_interfaces(transport, monkeypatch):
+  def unexpected(interface):
+    pytest.fail("default transport must not inspect interfaces")
+
+  monkeypatch.setattr(network, "_interface_device", unexpected)
+  state = transport()
+
+  assert state.http.interface is None
+  assert type(state.handlers[1]) is urllib.request.HTTPSHandler
+
+
+def test_bound_transport_keeps_existing_http_controls(transport, monkeypatch):
+  checked = []
+
+  def device(interface):
+    checked.append(interface)
+    return b"wlan0\x00"
+
+  monkeypatch.setattr(network, "_interface_device", device)
+  state = transport(
+    Response(status=302),
+    jar=new_jar(ctl_only=True),
+    interface="wlan0",
+  )
+
+  assert checked == ["wlan0"]
+  assert state.handlers[0].proxies == {}
+  assert isinstance(state.handlers[1], network._BoundHTTPSHandler)
+  assert isinstance(state.handlers[-1], ReturnStatuses)
+
+  with state.http.open(HOME_URL, probe=True) as response:
+    assert response.status == 302
+
+  with pytest.raises(Failure, match="origin"):
+    with state.http.open("https://example.com/"):
+      pass
+
+  assert len(state.calls) == 1
+  assert state.response.closed
+
+
+@pytest.mark.parametrize(
+  ("error", "reason"),
+  [
+    (
+      urllib.error.URLError(OSError(errno.ENETUNREACH, "private detail")),
+      "network is unreachable",
+    ),
+    (
+      urllib.error.URLError(socket.gaierror(socket.EAI_AGAIN, "private detail")),
+      "name resolution failed",
+    ),
+    (
+      urllib.error.URLError(TimeoutError("private detail")),
+      "timed out",
+    ),
+    (
+      urllib.error.URLError(ssl.SSLError("private detail")),
+      "TLS handshake failed",
+    ),
+    (
+      urllib.error.URLError("private detail"),
+      "connection failed",
+    ),
+    (
+      TimeoutError("private detail"),
+      "timed out",
+    ),
+  ],
+)
+def test_bound_errors_identify_route_without_exposing_request(
+  transport, monkeypatch, error, reason
+):
+  monkeypatch.setattr(
+    network, "_interface_device", lambda name: b"wlan0\x00"
+  )
+  state = transport(
+    jar=_jar_with(cookie()), error=error, interface="wlan0"
+  )
+
+  with pytest.raises(Failure) as captured:
+    with state.http.open(
+      HOME_URL + "&private=query", data=b"password=secret"
+    ):
+      pass
+
+  assert captured.value.message == (
+    f"connection to {CTL_HOST} via wlan0 failed: {reason}"
+  )
+  assert state.request.data is None
+  assert state.request.get_header("Cookie") is None
+  assert len(state.calls) == 1
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_bound_certificate_failure_stays_distinct(
+  transport, monkeypatch, wrapped
+):
+  monkeypatch.setattr(
+    network, "_interface_device", lambda name: b"wlan0\x00"
+  )
+  error = ssl.SSLCertVerificationError("private detail")
+  state = transport(
+    error=urllib.error.URLError(error) if wrapped else error,
+    interface="wlan0",
+  )
+
+  with pytest.raises(Failure) as captured:
+    with state.http.open(HOME_URL):
+      pass
+
+  assert captured.value.message == "TLS certificate verification failed"
+  assert len(state.calls) == 1

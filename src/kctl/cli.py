@@ -109,6 +109,14 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     metavar="PATH",
     help="private authentication-state directory",
   )
+  common.add_argument(
+    "--interface",
+    metavar="NAME",
+    help=(
+      "bind HTTPS sockets to a Linux interface; "
+      "system DNS unchanged, ignored by local commands"
+    ),
+  )
   global_options, remaining = common.parse_known_args(values)
 
   if not remaining:
@@ -191,6 +199,7 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
   options = parser.parse_args(remaining)
   options.state_dir = global_options.state_dir
+  options.interface = global_options.interface
   return options
 
 

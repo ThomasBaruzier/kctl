@@ -55,8 +55,10 @@ def cookie(name="JSESSIONID", domain=CTL_HOST, expires=None):
   )
 
 
-def options(command, directory):
-  return argparse.Namespace(command=command, state_dir=directory)
+def options(command, directory, interface=None):
+  return argparse.Namespace(
+    command=command, state_dir=directory, interface=interface
+  )
 
 
 @pytest.fixture(autouse=True)
@@ -89,6 +91,7 @@ def dependencies(monkeypatch):
     logout_error=None,
     calls=[],
     jars=[],
+    interfaces=[],
   )
 
   def new_jar(ctl_only=False):
@@ -135,9 +138,10 @@ def dependencies(monkeypatch):
     )
 
   class Auth:
-    def __init__(self, jar):
+    def __init__(self, jar, *, interface=None):
       self.jar = jar
       scenario.jars.append(jar)
+      scenario.interfaces.append(interface)
 
     def home(self, probe=False):
       scenario.calls.append(("home", probe))
@@ -656,7 +660,7 @@ def test_forget_does_not_read_configuration_or_import_auth(
   monkeypatch.setitem(sys.modules, "kctl.auth", None)
   monkeypatch.setitem(sys.modules, "kctl.network", None)
 
-  assert auth_command(options("forget", root)) == 0
+  assert auth_command(options("forget", root, interface="nonexistent")) == 0
   assert not (root / "cookies.json").exists()
   assert not (root / "account.json").exists()
   assert (root / ".lock").exists()
@@ -741,3 +745,190 @@ def test_state_directory_falls_back_to_home(monkeypatch, private_dir):
   monkeypatch.setattr(Path, "home", classmethod(lambda cls: private_dir))
 
   assert state_directory() == private_dir / ".local" / "state" / "kctl"
+
+
+@pytest.mark.parametrize("interface", [None, "wlan0"])
+@pytest.mark.parametrize("sso_reuse", [False, True])
+def test_session_reuse_keeps_the_selected_interface_without_persisting_it(
+  state, dependencies, interface, sso_reuse
+):
+  seed(state, sso=True)
+  before = {
+    name: state.read(name, session.COOKIE_LIMIT)
+    for name in ("cookies.json", "account.json")
+  }
+  dependencies.homes = (
+    [("guest", None), ("learner", "student-1")]
+    if sso_reuse else [("learner", "student-1")]
+  )
+
+  jar, page = authenticate(
+    state, interactive=False, quiet=True, interface=interface
+  )
+
+  try:
+    assert dependencies.interfaces == [interface] * (2 if sso_reuse else 1)
+    assert dependencies.calls == (
+      [("home", True), ("home", False)] if sso_reuse else [("home", True)]
+    )
+    assert page is dependencies.pages[-1]
+    assert {item.name for item in jar} == {"JSESSIONID", "SSOTOKEN"}
+    for name, raw in before.items():
+      actual = session.parse_json(state.read(name, session.COOKIE_LIMIT))
+      expected = session.parse_json(raw)
+      if name == "cookies.json":
+        identity = lambda cookie: (cookie["domain"], cookie["path"], cookie["name"])
+        actual["cookies"].sort(key=identity)
+        expected["cookies"].sort(key=identity)
+      assert actual == expected
+  finally:
+    jar.clear()
+
+
+@pytest.mark.parametrize("interface", [None, "wlan0"])
+def test_probe_sso_and_fresh_login_use_the_same_interface(
+  state, dependencies, env_file, interface
+):
+  seed(state, sso=True)
+  env_file("KCTL_STUDENT_ID=student-1\nKCTL_PASSWORD=secret\n")
+  dependencies.homes = [("guest", None), ("guest", None)]
+
+  jar, page = authenticate(
+    state, interactive=False, quiet=True, interface=interface
+  )
+
+  try:
+    assert dependencies.interfaces == [interface, interface, interface]
+    assert dependencies.calls == [
+      ("home", True),
+      ("home", False),
+      ("login", "student-1", "secret"),
+    ]
+    assert page is dependencies.login_page
+    assert state.account() == "student-1"
+  finally:
+    jar.clear()
+
+
+@pytest.mark.parametrize("command", ["login", "status", "logout"])
+def test_auth_command_forwards_selected_interface(
+  private_dir, dependencies, command
+):
+  root = private_dir / "state"
+  with State(root) as state:
+    seed(state, sso=True)
+  dependencies.homes = [("learner", "student-1")]
+
+  assert auth_command(options(command, root, interface="wlan0")) == 0
+
+  assert dependencies.interfaces == ["wlan0"]
+  assert dependencies.calls == (
+    [("logout",)] if command == "logout" else [("home", True)]
+  )
+  assert all(len(jar) == 0 for jar in dependencies.jars)
+
+
+@pytest.mark.parametrize("boundary", ["probe", "sso", "login"])
+def test_selected_route_failure_never_retries_on_another_route(
+  state, dependencies, env_file, boundary
+):
+  seed(state, sso=True)
+  env_file("KCTL_STUDENT_ID=student-1\nKCTL_PASSWORD=secret\n")
+  before = {
+    name: state.read(name, session.COOKIE_LIMIT)
+    for name in ("cookies.json", "account.json")
+  }
+  error = Failure(
+    "connection to sso.kmu.ac.kr via wlan0 failed: network is unreachable"
+  )
+  dependencies.homes = {
+    "probe": [error],
+    "sso": [("guest", None), error],
+    "login": [("guest", None), ("guest", None)],
+  }[boundary]
+  if boundary == "login":
+    dependencies.login_error = error
+
+  with pytest.raises(Failure) as captured:
+    authenticate(state, interactive=False, interface="wlan0")
+
+  assert captured.value is error
+  expected = [("home", True)]
+  if boundary != "probe":
+    expected.append(("home", False))
+  if boundary == "login":
+    expected.append(("login", "student-1", "secret"))
+  assert dependencies.calls == expected
+  assert dependencies.interfaces == ["wlan0"] * len(expected)
+  assert all(len(jar) == 0 for jar in dependencies.jars)
+  for name, raw in before.items():
+    assert state.read(name, session.COOKIE_LIMIT) == raw
+
+
+def test_invalid_selected_interface_is_not_reported_as_signed_out(
+  private_dir, dependencies, monkeypatch, capsys
+):
+  error = Failure("network interface nonexistent is unavailable")
+  calls = []
+
+  def fail(jar, *, interface=None):
+    calls.append(interface)
+    raise error
+
+  monkeypatch.setattr(sys.modules["kctl.auth"], "Auth", fail)
+
+  with pytest.raises(Failure) as captured:
+    auth_command(options(
+      "status", private_dir / "state", interface="nonexistent"
+    ))
+
+  assert captured.value is error
+  assert calls == ["nonexistent"]
+  assert capsys.readouterr().out == ""
+
+
+def test_logout_interface_failure_keeps_local_forgetting_semantics(
+  private_dir, dependencies, monkeypatch, capsys
+):
+  root = private_dir / "state"
+  with State(root) as state:
+    seed(state)
+  error = Failure("network interface nonexistent is unavailable")
+  calls = []
+  jars = []
+
+  def fail(jar, *, interface=None):
+    calls.append(interface)
+    jars.append(jar)
+    raise error
+
+  monkeypatch.setattr(sys.modules["kctl.auth"], "Auth", fail)
+
+  assert auth_command(options(
+    "logout", root, interface="nonexistent"
+  )) == 2
+
+  assert calls == ["nonexistent"]
+  assert all(len(jar) == 0 for jar in jars)
+  assert not (root / "cookies.json").exists()
+  assert not (root / "account.json").exists()
+  output = capsys.readouterr()
+  assert "remote logout not confirmed" in output.err
+  assert error.message in output.err
+  assert "local credentials removed" in output.out
+
+
+def test_logout_without_saved_session_does_not_construct_transport(
+  private_dir, dependencies, monkeypatch, capsys
+):
+  def unexpected(*args, **kwargs):
+    pytest.fail("logout without a session must not construct a transport")
+
+  monkeypatch.setattr(sys.modules["kctl.auth"], "Auth", unexpected)
+
+  assert auth_command(options(
+    "logout", private_dir / "state", interface="nonexistent"
+  )) == 0
+
+  assert "no saved session" in capsys.readouterr().out
+  assert dependencies.calls == []

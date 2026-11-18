@@ -266,6 +266,7 @@ def authenticate(
   quiet: bool = False,
   *,
   login: bool = True,
+  interface: str | None = None,
 ) -> tuple[http.cookiejar.CookieJar, Any]:
   from .auth import Auth
   from .network import ctl_jar, has_cookie, merge_ctl, new_jar
@@ -281,11 +282,11 @@ def authenticate(
   try:
     saved = state.cookies()
     probe = ctl_jar(saved)
-    role, account, page = Auth(probe).home(probe=True)
+    role, account, page = Auth(probe, interface=interface).home(probe=True)
     merged = merge_ctl(saved, probe)
 
     if role == "guest" and has_cookie(merged, "SSOTOKEN"):
-      role, account, page = Auth(merged).home()
+      role, account, page = Auth(merged, interface=interface).home()
 
     require(role in {"learner", "guest"}, "unexpected authentication role")
 
@@ -328,7 +329,9 @@ def authenticate(
       state.remove("cookies.json")
 
     fresh = new_jar()
-    page = Auth(fresh).password_login(student_id, password=password)
+    page = Auth(fresh, interface=interface).password_login(
+      student_id, password=password
+    )
     state.save_login(fresh, student_id)
 
     if not quiet:
@@ -345,7 +348,12 @@ def authenticate(
         jar.clear()
 
 
-def _logout_or_forget(state: State, command: str) -> int:
+def _logout_or_forget(
+  state: State,
+  command: str,
+  *,
+  interface: str | None = None,
+) -> int:
   jar = None
   code = 0
 
@@ -364,7 +372,7 @@ def _logout_or_forget(state: State, command: str) -> int:
           file=sys.stderr,
           flush=True,
         )
-        Auth(jar).logout()
+        Auth(jar, interface=interface).logout()
         print("signed out")
       else:
         print("no saved session")
@@ -396,13 +404,16 @@ def auth_command(options: argparse.Namespace) -> int:
 
   with State(directory) as state:
     if options.command in {"logout", "forget"}:
-      return _logout_or_forget(state, options.command)
+      return _logout_or_forget(
+        state, options.command, interface=options.interface
+      )
 
     try:
       jar, _ = authenticate(
         state,
         interactive=options.command == "login",
         login=options.command == "login",
+        interface=options.interface,
       )
     except Failure as error:
       if options.command == "status" and error.code == 1:
