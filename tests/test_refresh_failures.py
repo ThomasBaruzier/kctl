@@ -277,7 +277,7 @@ def test_submission_policy_applies_before_dashboard_failure(archive, monkeypatch
 
   code = workflows.run_sync(arguments([
     "--state-dir", str(root.parent / "state"),
-    "sync", str(root), "--course", "one", "--no-submissions",
+    "sync", str(root), "--course", "one",
   ]))
 
   assert code == 1
@@ -443,7 +443,7 @@ def test_sync_routes_pages_downloads_and_session_reuse_consistently(
     common += ["--interface", interface]
   options = arguments([
     *common, "sync", str(root), "--course", "one",
-    "--no-submissions", "--jobs", "1", "--job-timeout", "60",
+    "--jobs", "1", "--job-timeout", "60",
   ])
 
   if enrolled:

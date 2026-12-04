@@ -32,10 +32,11 @@ Normally, these do not need editing.
 Running kctl without a command downloads, processes, and exports your courses
 into `dump/`. Run it again to update the archive; unchanged results are reused.
 
-Submission files are included by default. To exclude them:
+Submission files and inline submission images are excluded by default. To
+include them:
 
 ```sh
-uv run kctl sync --no-submissions
+uv run kctl sync --include-submissions
 ```
 
 Choose another archive directory or select a course by its CTL ID:

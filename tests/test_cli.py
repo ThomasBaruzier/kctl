@@ -16,7 +16,7 @@ def test_no_command_selects_complete_sync():
 
   assert options.command == "sync"
   assert options.archive == Path("dump")
-  assert options.include_submissions is True
+  assert options.include_submissions is False
   assert options.refresh is False
   assert options.force is False
   assert options.course is None
@@ -46,14 +46,14 @@ def test_option_value_named_like_a_command_is_not_a_command():
 def test_explicit_sync_accepts_custom_archive():
   options = cli.arguments([
     "sync", "./semester", "--force", "--jobs", "2",
-    "--job-timeout", "1200", "--no-submissions",
+    "--job-timeout", "1200", "--include-submissions",
   ])
 
   assert options.archive == Path("semester")
   assert options.force is True
   assert options.jobs == 2
   assert options.job_timeout == 1200
-  assert options.include_submissions is False
+  assert options.include_submissions is True
 
 
 @pytest.mark.parametrize(
@@ -106,14 +106,14 @@ def test_interface_combines_with_existing_global_and_sync_options():
     "--state-dir", "private",
     "--interface", "wlan0",
     "--course", "one",
-    "--no-submissions",
+    "--include-submissions",
   ])
 
   assert options.command == "sync"
   assert options.state_dir == Path("private")
   assert options.interface == "wlan0"
   assert options.course == ["one"]
-  assert options.include_submissions is False
+  assert options.include_submissions is True
 
 
 @pytest.mark.parametrize(
@@ -184,7 +184,6 @@ def test_authentication_commands(command):
     ["ocr"],
     ["sync", "--convert"],
     ["sync", "--ocr"],
-    ["sync", "--include-submissions"],
     ["sync", "--output", "dump"],
     ["sync", "--jobs", "0"],
     ["sync", "--jobs", "33"],
@@ -195,7 +194,7 @@ def test_authentication_commands(command):
     ["sync", "--ref"],
     ["sync", "--inter", "wlan0"],
     ["process", "--refresh"],
-    ["process", "--no-submissions"],
+    ["process", "--include-submissions"],
     ["process", "--course", "one", "--file", "documents/file.txt"],
     ["export", "--force"],
     ["export", "--jobs", "2"],
@@ -231,7 +230,7 @@ def test_implicit_sync_help(capsys):
 
   assert captured.value.code == 0
   text = capsys.readouterr().out
-  assert "--no-submissions" in text
+  assert "--include-submissions" in text
   assert "--refresh" in text
 
 

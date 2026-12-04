@@ -344,7 +344,7 @@ def test_default_sync_runs_all_stages_once(stages):
   assert calls.count(("authenticate", True, True)) == 1
   assert calls.count(("home",)) == 1
   assert calls.count(("begin", "sync")) == 1
-  assert calls.count(("producer", True)) == 1
+  assert calls.count(("producer", False)) == 1
   assert ("export", ("course/one", "course/two")) in calls
   assert ("finish", "complete") in calls
   assert stages.producer_finished.is_set()
@@ -356,7 +356,7 @@ def test_default_sync_runs_all_stages_once(stages):
   selected = {
     call[1] for call in calls if call[0] == "enqueue"
   }
-  assert selected == {"current-one", "submission-one", "current-two"}
+  assert selected == {"current-one", "current-two"}
   assert "historical-one" not in selected
 
 
@@ -364,7 +364,9 @@ def test_sync_uses_one_interface_without_persisting_it(stages):
   before_items = copy.deepcopy(stages.data["items"])
   before_documents = copy.deepcopy(stages.data["documents"])
 
-  assert run_sync(arguments(["--interface", "wlan0"])) == 0
+  assert run_sync(arguments([
+    "--interface", "wlan0", "--include-submissions",
+  ])) == 0
 
   assert stages.auth_interfaces == ["wlan0"]
   assert stages.reader_interfaces == ["wlan0"]
@@ -481,21 +483,24 @@ def test_selected_sync_only_processes_and_exports_that_course(stages):
 
 
 def test_sync_passes_processing_and_submission_options(stages):
+  stages.data["items"]["course/one"]["include_submissions"] = False
+  stages.data["items"]["course/two"]["include_submissions"] = False
+
   assert run_sync(arguments([
     "--course", "one",
-    "--no-submissions",
+    "--include-submissions",
     "--force",
     "--jobs", "2",
     "--job-timeout", "100",
   ])) == 0
 
-  assert ("producer", False) in stages.calls
+  assert ("producer", True) in stages.calls
   assert ("processor", True, 2, 100) in stages.calls
-  assert ("enqueue", "submission-one") not in stages.calls
+  assert ("enqueue", "submission-one") in stages.calls
   assert ("export", ("course/one",)) in stages.calls
   snapshot = stages.producer_snapshot
-  assert snapshot["items"]["course/one"]["include_submissions"] is False
-  assert snapshot["items"]["course/two"]["include_submissions"] is True
+  assert snapshot["items"]["course/one"]["include_submissions"] is True
+  assert snapshot["items"]["course/two"]["include_submissions"] is False
 
 
 def test_submission_policy_is_applied_before_early_upstream_failure(stages):
@@ -509,7 +514,7 @@ def test_submission_policy_is_applied_before_early_upstream_failure(stages):
     ),
   ]
 
-  assert run_sync(arguments(["--course", "one", "--no-submissions"])) == 1
+  assert run_sync(arguments(["--course", "one"])) == 1
 
   assert stages.producer_snapshot["items"]["course/one"][
     "include_submissions"

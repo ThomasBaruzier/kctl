@@ -156,10 +156,9 @@ def arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     help="also fetch cached originals that lack HTTP validators",
   )
   sync.add_argument(
-    "--no-submissions",
-    action="store_false",
-    dest="include_submissions",
-    help="exclude submission files and inline submission images",
+    "--include-submissions",
+    action="store_true",
+    help="include submission files and inline submission images",
   )
 
   process = commands.add_parser(
